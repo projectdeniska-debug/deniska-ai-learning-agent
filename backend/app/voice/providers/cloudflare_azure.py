@@ -19,6 +19,8 @@ from backend.app.providers.openai_compatible import ProviderRequestError
 
 CLOUDFLARE_WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo"
 CLOUDFLARE_CHAT_MODEL = "@cf/qwen/qwen3-30b-a3b-fp8"
+# Used when no Azure key is set. English only: Workers AI has no Nepali TTS voice.
+CLOUDFLARE_TTS_MODEL = "@cf/deepgram/aura-1"
 MAX_TURN_SECONDS = 12
 MAX_TURN_BYTES = 16_000 * 2 * MAX_TURN_SECONDS
 MAX_TTS_BYTES = 1_200_000
@@ -29,20 +31,26 @@ MIN_VOICE_MS = 140
 POST_PLAYBACK_MUTE_SECONDS = 0.35
 
 
-def voice_provider_configured(config=settings) -> bool:
-    account_id = (config.live_voice_cloudflare_account_id or "").strip()
+def azure_tts_configured(config=settings) -> bool:
     region = (config.live_voice_azure_speech_region or "").strip()
-    cloudflare_token = config.live_voice_cloudflare_api_token
     azure_key = config.live_voice_azure_speech_key
+    return bool(
+        azure_key
+        and azure_key.get_secret_value().strip()
+        and re.fullmatch(r"[a-z0-9-]+", region, re.IGNORECASE)
+    )
+
+
+def voice_provider_configured(config=settings) -> bool:
+    """Cloudflare is required; Azure is optional and only adds the Nepali voice."""
+    account_id = (config.live_voice_cloudflare_account_id or "").strip()
+    cloudflare_token = config.live_voice_cloudflare_api_token
     return bool(
         config.live_voice_model == CLOUDFLARE_CHAT_MODEL
         and config.live_voice_student_terms_confirmed
         and re.fullmatch(r"[a-fA-F0-9]{32}", account_id)
         and cloudflare_token
         and cloudflare_token.get_secret_value().strip()
-        and azure_key
-        and azure_key.get_secret_value().strip()
-        and re.fullmatch(r"[a-z0-9-]+", region, re.IGNORECASE)
     )
 
 
@@ -215,11 +223,18 @@ class CloudflareAzureVoiceProvider:
         system_instruction: str,
         transcript: str,
     ) -> str:
+        language_rule = (
+            " Reply in the student's language. For Nepali, use Devanagari even if "
+            "the student spoke or wrote romanized Nepali."
+            if azure_tts_configured(self.config)
+            # The Cloudflare voice can only pronounce English.
+            else " Always reply in simple English, even if the student spoke Nepali."
+        )
         system = (
             system_instruction
-            + " Reply in the student's language. For Nepali, use Devanagari even if "
-            "the student spoke or wrote romanized Nepali. Keep the spoken answer "
-            "short, clear, age-appropriate, and to at most three sentences."
+            + language_rule
+            + " Keep the spoken answer short, clear, age-appropriate, and to at "
+            "most three sentences."
         )
         payload = {
             "model": self.config.live_voice_model,
@@ -259,6 +274,8 @@ class CloudflareAzureVoiceProvider:
         client: httpx.AsyncClient,
         text: str,
     ) -> bytes:
+        if not azure_tts_configured(self.config):
+            return await self.synthesize_cloudflare(client, text)
         locale, voice = response_locale(text)
         region = self.config.live_voice_azure_speech_region.strip()
         key = self.config.live_voice_azure_speech_key.get_secret_value()
@@ -286,6 +303,38 @@ class CloudflareAzureVoiceProvider:
         except httpx.HTTPError as exc:
             raise ProviderRequestError("Could not contact the speech service.") from exc
 
+        audio = response.content
+        if not audio or len(audio) % 2 or len(audio) > MAX_TTS_BYTES:
+            raise ProviderRequestError("Speech synthesis returned invalid or oversized audio.")
+        return audio
+
+    async def synthesize_cloudflare(self, client: httpx.AsyncClient, text: str) -> bytes:
+        # Same raw 24 kHz 16-bit mono PCM the S3 already plays from Azure.
+        payload = {
+            "text": text,
+            "speaker": "asteria",
+            "encoding": "linear16",
+            "container": "none",
+            "sample_rate": 24_000,
+        }
+        try:
+            response = await client.post(
+                f"{self.cloudflare_api_url}/ai/run/{CLOUDFLARE_TTS_MODEL}",
+                headers=self.cloudflare_headers,
+                json=payload,
+            )
+            response.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise ProviderRequestError("Speech synthesis timed out.") from exc
+        except httpx.HTTPStatusError as exc:
+            raise ProviderRequestError(
+                f"Speech synthesis returned HTTP {exc.response.status_code}."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ProviderRequestError("Could not contact the speech service.") from exc
+
+        if response.headers.get("content-type", "").startswith("application/json"):
+            raise ProviderRequestError("Speech synthesis returned no audio.")
         audio = response.content
         if not audio or len(audio) % 2 or len(audio) > MAX_TTS_BYTES:
             raise ProviderRequestError("Speech synthesis returned invalid or oversized audio.")

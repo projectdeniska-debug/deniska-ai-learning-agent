@@ -2,6 +2,7 @@ from fastapi import HTTPException
 
 from backend.app.agent.prompts import SYSTEM_PROMPT
 from backend.app.core.admin_store import AdminStore
+from backend.app.core.config import settings
 from backend.app.core.schemas import ChatRequest, ChatResponse
 from backend.app.providers.openai_compatible import (
     ProviderConfigurationError,
@@ -16,9 +17,9 @@ class LearningAgent:
 
     async def respond(self, request: ChatRequest) -> ChatResponse:
         defaults = {
-            "provider": "disabled",
-            "model": "",
-            "base_url": "",
+            "provider": settings.ai_provider,
+            "model": settings.ai_model or "",
+            "base_url": settings.ai_base_url or "",
             "system_prompt": SYSTEM_PROMPT,
             "language": "mixed",
             "context_limit": 4000,

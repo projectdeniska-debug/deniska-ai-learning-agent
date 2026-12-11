@@ -97,3 +97,31 @@ def test_full_bilingual_turn_uses_mocked_cloudflare_and_azure(monkeypatch):
     ]
     assert any(isinstance(event, bytes) for event in events)
     assert len(requests_seen) == 3
+
+
+def test_cloudflare_only_turn_speaks_english_without_azure(monkeypatch):
+    monkeypatch.setattr(settings, "live_voice_student_terms_confirmed", True)
+    monkeypatch.setattr(settings, "live_voice_model", "@cf/qwen/qwen3-30b-a3b-fp8")
+    monkeypatch.setattr(settings, "live_voice_cloudflare_account_id", "a" * 32)
+    monkeypatch.setattr(settings, "live_voice_cloudflare_api_token", SecretStr("test-cloudflare"))
+    monkeypatch.setattr(settings, "live_voice_azure_speech_key", None)
+    monkeypatch.setattr(settings, "live_voice_azure_speech_region", None)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/ai/v1/chat/completions"):
+            assert "simple English" in json.loads(request.content)["messages"][0]["content"]
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Hello."}}]})
+        if request.url.path.endswith("/ai/run/@cf/deepgram/aura-1"):
+            payload = json.loads(request.content)
+            assert payload["encoding"] == "linear16" and payload["sample_rate"] == 24_000
+            return httpx.Response(200, content=b"\x01\x00" * 2048, headers={"content-type": "audio/l16"})
+        return httpx.Response(404)
+
+    async def run():
+        provider = CloudflareAzureVoiceProvider(transport=httpx.MockTransport(handler))
+        session = await provider.connect(system_instruction="Be a tutor.")
+        async with session.client as client:
+            text = await provider.answer(client, system_instruction="Be a tutor.", transcript="namaste")
+            return await provider.synthesize(client, text)
+
+    assert asyncio.run(run()) == b"\x01\x00" * 2048
